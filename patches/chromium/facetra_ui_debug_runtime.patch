@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Facetra <engineering@facetra.com>
+Date: Fri, 29 Aug 2026 14:15:00 -0500
+Subject: feat: identify Facetra UI debug runtime
+
+Expose an opt-in, machine-verifiable product marker through CDP so the
+Facetra recorder can reject an unmodified Electron or Chromium binary.
+
+diff --git a/content/public/common/content_switches.h b/content/public/common/content_switches.h
+--- a/content/public/common/content_switches.h
++++ b/content/public/common/content_switches.h
+@@ -127,6 +127,7 @@ CONTENT_EXPORT extern const char kEnableWebGLDeveloperExtensions[];
+ CONTENT_EXPORT extern const char kEnableWebGLDraftExtensions[];
+ CONTENT_EXPORT extern const char kEnableWebGLImageChromium[];
+ CONTENT_EXPORT extern const char kEnableWebVR[];
++CONTENT_EXPORT extern const char kFacetraUiDebug[];
+ CONTENT_EXPORT extern const char kFileUrlPathAlias[];
+ CONTENT_EXPORT extern const char kForceDisplayList2dCanvas[];
+ CONTENT_EXPORT extern const char kForcePresentationReceiverForTesting[];
+diff --git a/content/public/common/content_switches.cc b/content/public/common/content_switches.cc
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -434,6 +434,10 @@ const char kEnableWebGLDraftExtensions[] = "enable-webgl-draft-extensions";
+ // Enables WebGL rendering into a scanout buffer for overlay support.
+ const char kEnableWebGLImageChromium[] = "enable-webgl-image-chromium";
+ 
++// Identifies a Facetra UI-debug runtime to attached DevTools clients. The
++// switch has no effect unless the caller opts in explicitly.
++const char kFacetraUiDebug[] = "facetra-ui-debug";
++
+ // Define an alias root directory which is replaced with the replacement string
+ // in file URLs. The format is "/alias=/replacement", which would turn
+ // file:///alias/some/path.html into file:///replacement/some/path.html.
+diff --git a/content/browser/devtools/protocol/browser_handler.cc b/content/browser/devtools/protocol/browser_handler.cc
+--- a/content/browser/devtools/protocol/browser_handler.cc
++++ b/content/browser/devtools/protocol/browser_handler.cc
+@@ -135,6 +135,10 @@ Response BrowserHandler::GetVersion(std::string* protocol_version,
+   *revision = embedder_support::GetChromiumGitRevision();
+   *product = GetContentClient()->browser()->GetProduct();
+   *user_agent = GetContentClient()->browser()->GetUserAgent();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kFacetraUiDebug)) {
++    *product = base::StrCat({*product, " FacetraDebug/1"});
++  }
+   *js_version = V8_VERSION_STRING;
+   return Response::Success();
+ }
+-- 
+2.50.1
+
