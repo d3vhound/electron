@@ -1,0 +1,1540 @@
+From 04c919a2ed01ce4a3ab07a28214582a6e73cde7d Mon Sep 17 00:00:00 2001
+From: Facetra <engineering@facetra.com>
+Date: Sat, 29 Aug 2026 14:50:33 -0500
+Subject: [PATCH] feat: add native Facetra debug capture domain
+
+---
+ content/browser/BUILD.gn                      |   6 +
+ content/browser/devtools/BUILD.gn             |  11 +-
+ .../devtools/browser_devtools_agent_host.cc   |   8 +
+ content/browser/devtools/facetra_debug.pdl    |  78 +++
+ .../protocol/facetra_debug_artifact_spool.cc  | 389 +++++++++++
+ .../protocol/facetra_debug_artifact_spool.h   | 116 ++++
+ .../protocol/facetra_debug_handler.cc         | 647 ++++++++++++++++++
+ .../devtools/protocol/facetra_debug_handler.h | 116 ++++
+ content/browser/devtools/protocol_config.json |   4 +
+ content/public/common/content_switches.cc     |   5 +-
+ content/public/common/content_switches.h      |   1 +
+ 11 files changed, 1377 insertions(+), 4 deletions(-)
+ create mode 100644 content/browser/devtools/facetra_debug.pdl
+ create mode 100644 content/browser/devtools/protocol/facetra_debug_artifact_spool.cc
+ create mode 100644 content/browser/devtools/protocol/facetra_debug_artifact_spool.h
+ create mode 100644 content/browser/devtools/protocol/facetra_debug_handler.cc
+ create mode 100644 content/browser/devtools/protocol/facetra_debug_handler.h
+
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 5a1b57d..08bfe06 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -932,6 +932,12 @@ source_set("browser") {
+     "devtools/protocol/dom_handler.h",
+     "devtools/protocol/emulation_handler.cc",
+     "devtools/protocol/emulation_handler.h",
++    "$target_gen_dir/devtools/protocol/facetra_debug.cc",
++    "$target_gen_dir/devtools/protocol/facetra_debug.h",
++    "devtools/protocol/facetra_debug_artifact_spool.cc",
++    "devtools/protocol/facetra_debug_artifact_spool.h",
++    "devtools/protocol/facetra_debug_handler.cc",
++    "devtools/protocol/facetra_debug_handler.h",
+     "devtools/protocol/fedcm_handler.cc",
+     "devtools/protocol/fedcm_handler.h",
+     "devtools/protocol/fetch_handler.cc",
+diff --git a/content/browser/devtools/BUILD.gn b/content/browser/devtools/BUILD.gn
+index 4cecc08..07a7389 100644
+--- a/content/browser/devtools/BUILD.gn
++++ b/content/browser/devtools/BUILD.gn
+@@ -51,7 +51,7 @@ if (enable_devtools_frontend) {
+   }
+ }
+ 
+-# Here we concatenate the viz_debugger.pdl and native_profiling.pdl
++# Here we concatenate FacetraDebug and optional embedder domains
+ # into our browser protocol. This technique is nearly identical to what is
+ # done for cros_protocol.pdl in chrome/browser/devtools
+ _concatenated_protocol_path =
+@@ -66,7 +66,12 @@ action("concatenate_protocols") {
+   output_file = _concatenated_protocol_path
+   outputs = [ output_file ]
+ 
+-  args = [ rebase_path(_blink_protocol_path, root_build_dir) ]
++  _facetra_debug_pdl = "//content/browser/devtools/facetra_debug.pdl"
++  inputs += [ _facetra_debug_pdl ]
++  args = [
++    rebase_path(_blink_protocol_path, root_build_dir),
++    rebase_path(_facetra_debug_pdl, root_build_dir),
++  ]
+   if (use_viz_debugger) {
+     _visual_debugger_pdl = "//components/viz/common/debugger/viz_debugger.pdl"
+     inputs += [ _visual_debugger_pdl ]
+@@ -113,6 +118,8 @@ inspector_protocol_generate("protocol_sources") {
+     "protocol/dom.h",
+     "protocol/emulation.cc",
+     "protocol/emulation.h",
++    "protocol/facetra_debug.cc",
++    "protocol/facetra_debug.h",
+     "protocol/fed_cm.cc",
+     "protocol/fed_cm.h",
+     "protocol/fetch.cc",
+diff --git a/content/browser/devtools/browser_devtools_agent_host.cc b/content/browser/devtools/browser_devtools_agent_host.cc
+index b7a39e2..b89ac41 100644
+--- a/content/browser/devtools/browser_devtools_agent_host.cc
++++ b/content/browser/devtools/browser_devtools_agent_host.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/auto_reset.h"
+ #include "base/clang_profiling_buildflags.h"
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+ #include "base/memory/ptr_util.h"
+@@ -16,6 +17,7 @@
+ #include "components/viz/common/buildflags.h"
+ #include "content/browser/devtools/devtools_session.h"
+ #include "content/browser/devtools/protocol/browser_handler.h"
++#include "content/browser/devtools/protocol/facetra_debug_handler.h"
+ #include "content/browser/devtools/protocol/fetch_handler.h"
+ #include "content/browser/devtools/protocol/io_handler.h"
+ #include "content/browser/devtools/protocol/memory_handler.h"
+@@ -30,6 +32,7 @@
+ #include "content/browser/devtools/service_worker_devtools_agent_host.h"
+ #include "content/browser/renderer_host/frame_tree_node.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "content/public/common/content_switches.h"
+ 
+ #ifdef ENABLE_BLUETOOTH_EMULATION
+ #include "content/browser/devtools/protocol/bluetooth_emulation_handler.h"
+@@ -201,6 +204,11 @@ bool BrowserDevToolsAgentHost::AttachSession(DevToolsSession* session) {
+ #endif
+   session->CreateAndAddHandler<protocol::BrowserHandler>(
+       session->GetClient()->MayWriteLocalFiles());
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kFacetraUiDebug)) {
++    session->CreateAndAddHandler<protocol::FacetraDebugHandler>(
++        session->GetClient()->MayWriteLocalFiles());
++  }
+ #if BUILDFLAG(USE_VIZ_DEBUGGER)
+   session->CreateAndAddHandler<protocol::VisualDebuggerHandler>();
+ #endif
+diff --git a/content/browser/devtools/facetra_debug.pdl b/content/browser/devtools/facetra_debug.pdl
+new file mode 100644
+index 0000000..21972fb
+--- /dev/null
++++ b/content/browser/devtools/facetra_debug.pdl
+@@ -0,0 +1,78 @@
++# Copyright 2026 Facetra
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++version
++  major 1
++  minor 0
++
++# Native, loss-accounted capture for Facetra UI debugging. This domain is only
++# wired on a trusted browser target when --facetra-ui-debug is present.
++domain FacetraDebug
++  command getCapabilities
++    returns
++      string capabilities
++
++  command start
++    parameters
++      string targetId
++      optional integer maxFrames
++      optional integer maxDurationMs
++      optional integer maxBytes
++      optional integer intervalMs
++    returns
++      string sessionId
++      string sessionPath
++
++  command stop
++
++  command getStatus
++    returns
++      string status
++
++  command materializeFrame
++    parameters
++      integer frameId
++    returns
++      string path
++
++  event frameStored
++    parameters
++      integer frameId
++      number timestamp
++      integer width
++      integer height
++      string format
++      integer byteOffset
++      integer encodedBytes
++      integer recordBytes
++      string sha256
++
++  event frameDeduplicated
++    parameters
++      integer frameId
++      number timestamp
++      integer sameAsFrameId
++      integer width
++      integer height
++      string sha256
++
++  event captureGap
++    parameters
++      integer startFrameId
++      integer endFrameId
++      number startTimestamp
++      number endTimestamp
++      integer count
++      integer durationMs
++      string reason
++
++  event captureStopped
++    parameters
++      string reason
++      integer uniqueFrames
++      integer deduplicatedFrames
++      integer gapFrames
++      integer gapRanges
++      integer bytes
++      integer maxConsecutiveGapDurationMs
+diff --git a/content/browser/devtools/protocol/facetra_debug_artifact_spool.cc b/content/browser/devtools/protocol/facetra_debug_artifact_spool.cc
+new file mode 100644
+index 0000000..0b92cc0
+--- /dev/null
++++ b/content/browser/devtools/protocol/facetra_debug_artifact_spool.cc
+@@ -0,0 +1,389 @@
++// Copyright 2026 Facetra
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/browser/devtools/protocol/facetra_debug_artifact_spool.h"
++
++#include <climits>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/files/file.h"
++#include "base/files/file_util.h"
++#include "base/json/json_writer.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/stringprintf.h"
++#include "base/values.h"
++#include "crypto/hash.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/codec/png_codec.h"
++
++namespace content::protocol {
++namespace {
++
++constexpr char kManifestName[] = "manifest.ndjson";
++constexpr char kPixelsName[] = "pixels.bin";
++constexpr char kFrameMagic[] = "FCTRF001";
++constexpr char kCommitMagic[] = "FCTRC001";
++
++FacetraDebugSpoolResult Error(std::string message) {
++  FacetraDebugSpoolResult result;
++  result.error = std::move(message);
++  return result;
++}
++
++std::string ToJsonLine(base::Value::Dict value) {
++  auto json = base::WriteJson(value);
++  if (!json) {
++    return {};
++  }
++  json->push_back('\n');
++  return std::move(*json);
++}
++
++bool AppendRecord(const base::FilePath& path, std::string_view data) {
++  base::File file(path, base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_APPEND |
++                            base::File::FLAG_WRITE);
++  return file.IsValid() &&
++         file.WriteAtCurrentPosAndCheck(base::as_byte_span(data));
++}
++
++bool FlushExistingFile(const base::FilePath& path) {
++  base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++  return file.IsValid() && file.Flush();
++}
++
++bool AppendManifestRecord(const base::FilePath& session_path,
++                          std::string_view data,
++                          bool checkpoint) {
++  if (checkpoint && !FlushExistingFile(session_path.AppendASCII(kPixelsName))) {
++    return false;
++  }
++  if (!AppendRecord(session_path.AppendASCII(kManifestName), data)) {
++    return false;
++  }
++  return !checkpoint ||
++         FlushExistingFile(session_path.AppendASCII(kManifestName));
++}
++
++FacetraDebugSpoolResult AppendStopAndFlush(const base::FilePath& session_path,
++                                           base::Value::Dict entry) {
++  const std::string line = ToJsonLine(std::move(entry));
++  if (line.empty() ||
++      !AppendManifestRecord(session_path, line, /*checkpoint=*/true)) {
++    return Error("failed to durably finalize capture artifacts");
++  }
++  FacetraDebugSpoolResult result;
++  result.ok = true;
++  return result;
++}
++
++}  // namespace
++
++FacetraDebugSpoolResult::FacetraDebugSpoolResult() = default;
++FacetraDebugSpoolResult::~FacetraDebugSpoolResult() = default;
++FacetraDebugFrameRecord::FacetraDebugFrameRecord() = default;
++FacetraDebugFrameRecord::FacetraDebugFrameRecord(
++    const FacetraDebugFrameRecord&) = default;
++FacetraDebugFrameRecord& FacetraDebugFrameRecord::operator=(
++    const FacetraDebugFrameRecord&) = default;
++FacetraDebugFrameRecord::FacetraDebugFrameRecord(FacetraDebugFrameRecord&&) =
++    default;
++FacetraDebugFrameRecord& FacetraDebugFrameRecord::operator=(
++    FacetraDebugFrameRecord&&) = default;
++FacetraDebugFrameRecord::~FacetraDebugFrameRecord() = default;
++FacetraDebugGapRecord::FacetraDebugGapRecord() = default;
++FacetraDebugGapRecord::FacetraDebugGapRecord(const FacetraDebugGapRecord&) =
++    default;
++FacetraDebugGapRecord& FacetraDebugGapRecord::operator=(
++    const FacetraDebugGapRecord&) = default;
++FacetraDebugGapRecord::FacetraDebugGapRecord(FacetraDebugGapRecord&&) = default;
++FacetraDebugGapRecord& FacetraDebugGapRecord::operator=(
++    FacetraDebugGapRecord&&) = default;
++FacetraDebugGapRecord::~FacetraDebugGapRecord() = default;
++FacetraDebugMaterializeResult::FacetraDebugMaterializeResult() = default;
++FacetraDebugMaterializeResult::~FacetraDebugMaterializeResult() = default;
++
++FacetraDebugSpoolResult FacetraDebugArtifactSpool::CreateSession(
++    const base::FilePath& session_path,
++    std::string session_json) {
++  if (!base::CreateDirectory(session_path.AppendASCII("materialized"))) {
++    return Error("failed to create capture session directory");
++  }
++  if (!base::WriteFile(session_path.AppendASCII("session.json"),
++                       session_json) ||
++      !base::WriteFile(session_path.AppendASCII(kManifestName),
++                       std::string_view()) ||
++      !base::WriteFile(session_path.AppendASCII(kPixelsName),
++                       base::span<const uint8_t>())) {
++    return Error("failed to initialize capture artifacts");
++  }
++  FacetraDebugSpoolResult result;
++  result.ok = true;
++  return result;
++}
++
++FacetraDebugFrameRecord FacetraDebugArtifactSpool::StoreFrame(
++    const base::FilePath& session_path,
++    int frame_id,
++    double timestamp,
++    SkBitmap bitmap,
++    int byte_budget,
++    std::optional<FacetraDebugFrameRecord> previous_frame,
++    bool flush) {
++  FacetraDebugFrameRecord record;
++  record.frame_id = frame_id;
++  record.timestamp = timestamp;
++  record.width = bitmap.width();
++  record.height = bitmap.height();
++
++  if (bitmap.drawsNothing()) {
++    record.error = "surface copy produced an empty bitmap";
++    return record;
++  }
++  std::optional<std::vector<uint8_t>> png =
++      gfx::PNGCodec::FastEncodeBGRASkBitmap(bitmap,
++                                            /*discard_transparency=*/false);
++  if (!png || png->empty() || png->size() > INT_MAX) {
++    record.error = "failed to encode surface copy as PNG";
++    return record;
++  }
++  record.encoded_bytes = static_cast<int>(png->size());
++  record.sha256 = base::HexEncode(crypto::hash::Sha256(*png));
++
++  if (previous_frame && previous_frame->ok &&
++      previous_frame->sha256 == record.sha256) {
++    record.deduplicated = true;
++    record.same_as_frame_id = previous_frame->frame_id;
++    record.byte_offset = previous_frame->byte_offset;
++    record.encoded_bytes = previous_frame->encoded_bytes;
++
++    base::Value::Dict entry;
++    entry.Set("type", "sameAsPrevious");
++    entry.Set("frameId", record.frame_id);
++    entry.Set("timestamp", record.timestamp);
++    entry.Set("sameAsFrameId", record.same_as_frame_id);
++    entry.Set("sha256", record.sha256);
++    const std::string line = ToJsonLine(std::move(entry));
++    if (line.empty() || !AppendManifestRecord(session_path, line, flush)) {
++      record.error = "failed to append deduplicated frame record";
++      return record;
++    }
++    record.ok = true;
++    return record;
++  }
++
++  base::Value::Dict metadata;
++  metadata.Set("frameId", record.frame_id);
++  metadata.Set("timestamp", record.timestamp);
++  metadata.Set("width", record.width);
++  metadata.Set("height", record.height);
++  metadata.Set("format", record.format);
++  metadata.Set("encodedBytes", record.encoded_bytes);
++  metadata.Set("sha256", record.sha256);
++  const auto metadata_json = base::WriteJson(metadata);
++  if (!metadata_json || metadata_json->size() > INT_MAX) {
++    record.error = "failed to encode frame metadata";
++    return record;
++  }
++
++  const std::string header =
++      base::StringPrintf("%s %08X %08X\n", kFrameMagic,
++                         static_cast<unsigned int>(metadata_json->size()),
++                         static_cast<unsigned int>(png->size()));
++  const std::string trailer =
++      base::StringPrintf("\n%s %s\n", kCommitMagic, record.sha256.c_str());
++  const size_t record_size =
++      header.size() + metadata_json->size() + 1u + png->size() + trailer.size();
++  if (record_size > static_cast<size_t>(INT_MAX) || byte_budget < 0 ||
++      record_size > static_cast<size_t>(byte_budget)) {
++    record.limit_exceeded = true;
++    record.error = "encoded frame exceeds remaining byte budget";
++    return record;
++  }
++
++  base::File pixels(session_path.AppendASCII(kPixelsName),
++                    base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_APPEND |
++                        base::File::FLAG_WRITE);
++  if (!pixels.IsValid()) {
++    record.error = "failed to open pixel spool";
++    return record;
++  }
++  const int64_t record_offset = pixels.GetLength();
++  if (record_offset < 0 || record_offset > INT_MAX ||
++      record_size > static_cast<size_t>(INT_MAX - record_offset)) {
++    record.error = "pixel spool offset is outside the supported range";
++    return record;
++  }
++  record.byte_offset = base::checked_cast<int>(record_offset + header.size() +
++                                               metadata_json->size() + 1u);
++
++  std::vector<uint8_t> framed_record;
++  framed_record.reserve(record_size);
++  framed_record.insert(framed_record.end(), header.begin(), header.end());
++  framed_record.insert(framed_record.end(), metadata_json->begin(),
++                       metadata_json->end());
++  framed_record.push_back('\n');
++  framed_record.insert(framed_record.end(), png->begin(), png->end());
++  framed_record.insert(framed_record.end(), trailer.begin(), trailer.end());
++  if (!pixels.WriteAtCurrentPosAndCheck(framed_record)) {
++    record.error = "failed to append committed frame record";
++    return record;
++  }
++  pixels.Close();
++  record.record_bytes = static_cast<int>(framed_record.size());
++
++  base::Value::Dict entry;
++  entry.Set("type", "frame");
++  entry.Set("frameId", record.frame_id);
++  entry.Set("timestamp", record.timestamp);
++  entry.Set("width", record.width);
++  entry.Set("height", record.height);
++  entry.Set("format", record.format);
++  entry.Set("byteOffset", record.byte_offset);
++  entry.Set("encodedBytes", record.encoded_bytes);
++  entry.Set("recordBytes", record.record_bytes);
++  entry.Set("sha256", record.sha256);
++  const std::string line = ToJsonLine(std::move(entry));
++  if (line.empty() || !AppendManifestRecord(session_path, line, flush)) {
++    record.error = "pixel bytes stored but manifest append failed";
++    return record;
++  }
++  record.ok = true;
++  return record;
++}
++
++FacetraDebugGapRecord FacetraDebugArtifactSpool::StoreGap(
++    const base::FilePath& session_path,
++    int start_frame_id,
++    int end_frame_id,
++    double start_timestamp,
++    double end_timestamp,
++    int count,
++    int duration_ms,
++    std::string reason,
++    bool flush) {
++  FacetraDebugGapRecord record;
++  record.start_frame_id = start_frame_id;
++  record.end_frame_id = end_frame_id;
++  record.start_timestamp = start_timestamp;
++  record.end_timestamp = end_timestamp;
++  record.count = count;
++  record.duration_ms = duration_ms;
++  record.reason = std::move(reason);
++  base::Value::Dict entry;
++  entry.Set("type", "gapRange");
++  entry.Set("startFrameId", record.start_frame_id);
++  entry.Set("endFrameId", record.end_frame_id);
++  entry.Set("startTimestamp", record.start_timestamp);
++  entry.Set("endTimestamp", record.end_timestamp);
++  entry.Set("count", record.count);
++  entry.Set("durationMs", record.duration_ms);
++  entry.Set("reason", record.reason);
++  const std::string line = ToJsonLine(std::move(entry));
++  if (line.empty() || !AppendManifestRecord(session_path, line, flush)) {
++    record.error = "failed to append capture gap range";
++    return record;
++  }
++  record.ok = true;
++  return record;
++}
++
++FacetraDebugSpoolResult FacetraDebugArtifactSpool::StoreStopped(
++    const base::FilePath& session_path,
++    std::string reason,
++    int unique_frames,
++    int deduplicated_frames,
++    int gap_frames,
++    int gap_ranges,
++    int bytes,
++    int max_consecutive_gap_duration_ms) {
++  base::Value::Dict entry;
++  entry.Set("type", "stopped");
++  entry.Set("reason", std::move(reason));
++  entry.Set("uniqueFrames", unique_frames);
++  entry.Set("deduplicatedFrames", deduplicated_frames);
++  entry.Set("gapFrames", gap_frames);
++  entry.Set("gapRanges", gap_ranges);
++  entry.Set("attemptedFrames",
++            unique_frames + deduplicated_frames + gap_frames);
++  entry.Set("bytes", bytes);
++  entry.Set("maxConsecutiveGapDurationMs", max_consecutive_gap_duration_ms);
++  return AppendStopAndFlush(session_path, std::move(entry));
++}
++
++FacetraDebugSpoolResult FacetraDebugArtifactSpool::StoreDetachedStop(
++    const base::FilePath& session_path) {
++  base::Value::Dict entry;
++  entry.Set("type", "stopped");
++  entry.Set("reason", "handler-detached");
++  entry.Set("aggregateState", "unknown");
++  return AppendStopAndFlush(session_path, std::move(entry));
++}
++
++FacetraDebugMaterializeResult FacetraDebugArtifactSpool::MaterializeFrame(
++    const base::FilePath& session_path,
++    FacetraDebugFrameRecord record) {
++  FacetraDebugMaterializeResult result;
++  if (record.byte_offset < 0 || record.encoded_bytes <= 0) {
++    result.error = "stored frame range is invalid";
++    return result;
++  }
++  std::vector<uint8_t> png(record.encoded_bytes);
++  base::File source(session_path.AppendASCII(kPixelsName),
++                    base::File::FLAG_OPEN | base::File::FLAG_READ);
++  if (!source.IsValid() ||
++      !source.ReadAndCheck(record.byte_offset, base::span(png))) {
++    result.error = "failed to read frame bytes from pixel spool";
++    return result;
++  }
++  if (base::HexEncode(crypto::hash::Sha256(png)) != record.sha256) {
++    result.error = "stored frame failed SHA-256 integrity verification";
++    return result;
++  }
++
++  const base::FilePath output =
++      session_path.AppendASCII("materialized")
++          .AppendASCII(base::StringPrintf("frame-%06d.png", record.frame_id));
++  if (!base::WriteFile(output, png)) {
++    result.error = "failed to write materialized frame";
++    return result;
++  }
++
++  base::Value::Dict sidecar;
++  sidecar.Set("frameId", record.frame_id);
++  sidecar.Set("width", record.width);
++  sidecar.Set("height", record.height);
++  sidecar.Set("format", record.format);
++  sidecar.Set("encodedBytes", record.encoded_bytes);
++  sidecar.Set("sha256", record.sha256);
++  if (record.deduplicated) {
++    sidecar.Set("sameAsFrameId", record.same_as_frame_id);
++  }
++  const auto sidecar_json = base::WriteJson(sidecar);
++  if (!sidecar_json ||
++      !base::WriteFile(output.AddExtensionASCII("json"), *sidecar_json)) {
++    result.error = "frame materialized but sidecar write failed";
++    return result;
++  }
++
++  base::Value::Dict entry;
++  entry.Set("type", "materialized");
++  entry.Set("frameId", record.frame_id);
++  entry.Set("path", output.AsUTF8Unsafe());
++  const std::string line = ToJsonLine(std::move(entry));
++  if (line.empty() ||
++      !AppendManifestRecord(session_path, line, /*checkpoint=*/true)) {
++    result.error = "frame materialized but manifest append failed";
++    return result;
++  }
++
++  result.ok = true;
++  result.path = output;
++  return result;
++}
++
++}  // namespace content::protocol
+diff --git a/content/browser/devtools/protocol/facetra_debug_artifact_spool.h b/content/browser/devtools/protocol/facetra_debug_artifact_spool.h
+new file mode 100644
+index 0000000..c8c8687
+--- /dev/null
++++ b/content/browser/devtools/protocol/facetra_debug_artifact_spool.h
+@@ -0,0 +1,116 @@
++// Copyright 2026 Facetra
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_DEVTOOLS_PROTOCOL_FACETRA_DEBUG_ARTIFACT_SPOOL_H_
++#define CONTENT_BROWSER_DEVTOOLS_PROTOCOL_FACETRA_DEBUG_ARTIFACT_SPOOL_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "base/files/file_path.h"
++
++class SkBitmap;
++
++namespace content::protocol {
++
++struct FacetraDebugSpoolResult {
++  FacetraDebugSpoolResult();
++  ~FacetraDebugSpoolResult();
++
++  bool ok = false;
++  std::string error;
++};
++
++struct FacetraDebugFrameRecord : FacetraDebugSpoolResult {
++  FacetraDebugFrameRecord();
++  FacetraDebugFrameRecord(const FacetraDebugFrameRecord&);
++  FacetraDebugFrameRecord& operator=(const FacetraDebugFrameRecord&);
++  FacetraDebugFrameRecord(FacetraDebugFrameRecord&&);
++  FacetraDebugFrameRecord& operator=(FacetraDebugFrameRecord&&);
++  ~FacetraDebugFrameRecord();
++
++  int frame_id = 0;
++  double timestamp = 0;
++  int width = 0;
++  int height = 0;
++  std::string format = "png";
++  int byte_offset = 0;
++  int encoded_bytes = 0;
++  int record_bytes = 0;
++  std::string sha256;
++  bool limit_exceeded = false;
++  bool deduplicated = false;
++  int same_as_frame_id = 0;
++};
++
++struct FacetraDebugGapRecord : FacetraDebugSpoolResult {
++  FacetraDebugGapRecord();
++  FacetraDebugGapRecord(const FacetraDebugGapRecord&);
++  FacetraDebugGapRecord& operator=(const FacetraDebugGapRecord&);
++  FacetraDebugGapRecord(FacetraDebugGapRecord&&);
++  FacetraDebugGapRecord& operator=(FacetraDebugGapRecord&&);
++  ~FacetraDebugGapRecord();
++
++  int start_frame_id = 0;
++  int end_frame_id = 0;
++  double start_timestamp = 0;
++  double end_timestamp = 0;
++  int count = 0;
++  int duration_ms = 0;
++  std::string reason;
++};
++
++struct FacetraDebugMaterializeResult : FacetraDebugSpoolResult {
++  FacetraDebugMaterializeResult();
++  ~FacetraDebugMaterializeResult();
++
++  base::FilePath path;
++};
++
++// The only filesystem interface used by FacetraDebug capture. Each operation
++// is posted to one sequenced task runner by the handler, so manifest records
++// and pixel bytes remain ordered. Records are flushed at a bounded cadence and
++// both artifact files are flushed by the terminal stop record.
++class FacetraDebugArtifactSpool {
++ public:
++  static FacetraDebugSpoolResult CreateSession(
++      const base::FilePath& session_path,
++      std::string session_json);
++  static FacetraDebugFrameRecord StoreFrame(
++      const base::FilePath& session_path,
++      int frame_id,
++      double timestamp,
++      SkBitmap bitmap,
++      int byte_budget,
++      std::optional<FacetraDebugFrameRecord> previous_frame,
++      bool flush);
++  static FacetraDebugGapRecord StoreGap(const base::FilePath& session_path,
++                                        int start_frame_id,
++                                        int end_frame_id,
++                                        double start_timestamp,
++                                        double end_timestamp,
++                                        int count,
++                                        int duration_ms,
++                                        std::string reason,
++                                        bool flush);
++  static FacetraDebugSpoolResult StoreStopped(
++      const base::FilePath& session_path,
++      std::string reason,
++      int unique_frames,
++      int deduplicated_frames,
++      int gap_frames,
++      int gap_ranges,
++      int bytes,
++      int max_consecutive_gap_duration_ms);
++  static FacetraDebugSpoolResult StoreDetachedStop(
++      const base::FilePath& session_path);
++  static FacetraDebugMaterializeResult MaterializeFrame(
++      const base::FilePath& session_path,
++      FacetraDebugFrameRecord record);
++};
++
++}  // namespace content::protocol
++
++#endif  // CONTENT_BROWSER_DEVTOOLS_PROTOCOL_FACETRA_DEBUG_ARTIFACT_SPOOL_H_
+diff --git a/content/browser/devtools/protocol/facetra_debug_handler.cc b/content/browser/devtools/protocol/facetra_debug_handler.cc
+new file mode 100644
+index 0000000..84e6767
+--- /dev/null
++++ b/content/browser/devtools/protocol/facetra_debug_handler.cc
+@@ -0,0 +1,647 @@
++// Copyright 2026 Facetra
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/browser/devtools/protocol/facetra_debug_handler.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/uuid.h"
++#include "base/values.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/content_switches.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace content::protocol {
++namespace {
++
++constexpr int kMinFrames = 1;
++constexpr int kMaxFrames = 250000;
++constexpr int kMinDurationMs = 100;
++constexpr int kMaxDurationMs = 125 * 60 * 1000;
++constexpr int kDefaultDurationMs = 120000;
++constexpr int kMinBytes = 1024 * 1024;
++constexpr int kMaxBytes = 1024 * 1024 * 1024;
++constexpr int kDefaultBytes = 512 * 1024 * 1024;
++constexpr int kMinIntervalMs = 100;
++constexpr int kMaxIntervalMs = 1000;
++constexpr int kDefaultIntervalMs = 100;
++constexpr base::TimeDelta kFlushInterval = base::Milliseconds(200);
++
++bool InRange(std::optional<int> value, int minimum, int maximum) {
++  return !value || (*value >= minimum && *value <= maximum);
++}
++
++std::string JsonOrEmpty(base::Value::Dict value) {
++  auto json = base::WriteJson(value);
++  return json ? std::move(*json) : std::string();
++}
++
++using OwnedBitmapCallback = base::OnceCallback<void(SkBitmap)>;
++
++// CopyFromSurface may reply on any sequence. Take ownership of the bitmap
++// there, then move all handler and WebContents state back to the UI sequence.
++void CopyBitmapAndPost(
++    scoped_refptr<base::SingleThreadTaskRunner> ui_task_runner,
++    OwnedBitmapCallback callback,
++    const SkBitmap& bitmap) {
++  SkBitmap owned_bitmap(bitmap);
++  ui_task_runner->PostTask(
++      FROM_HERE, base::BindOnce(std::move(callback), std::move(owned_bitmap)));
++}
++
++void StoreDetachedStop(const base::FilePath& session_path) {
++  FacetraDebugArtifactSpool::StoreDetachedStop(session_path);
++}
++
++}  // namespace
++
++FacetraDebugHandler::FacetraDebugHandler(bool may_write_local_files)
++    : DevToolsDomainHandler(FacetraDebug::Metainfo::domainName),
++      may_write_local_files_(may_write_local_files),
++      spool_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {}
++
++FacetraDebugHandler::~FacetraDebugHandler() {
++  capture_timer_.Stop();
++  if ((capturing_ || starting_ || operation_in_flight_) &&
++      !stop_record_in_flight_ && !session_path_.empty()) {
++    spool_task_runner_->PostTask(
++        FROM_HERE, base::BindOnce(&StoreDetachedStop, session_path_));
++  }
++}
++
++void FacetraDebugHandler::Wire(UberDispatcher* dispatcher) {
++  frontend_ = std::make_unique<FacetraDebug::Frontend>(dispatcher->channel());
++  FacetraDebug::Dispatcher::wire(dispatcher, this);
++}
++
++DispatchResponse FacetraDebugHandler::GetCapabilities(
++    std::string* capabilities) {
++  *capabilities = BuildCapabilitiesJson();
++  return DispatchResponse::Success();
++}
++
++void FacetraDebugHandler::Start(const std::string& target_id,
++                                std::optional<int> max_frames,
++                                std::optional<int> max_duration_ms,
++                                std::optional<int> max_bytes,
++                                std::optional<int> interval_ms,
++                                std::unique_ptr<StartCallback> callback) {
++  if (!may_write_local_files_) {
++    callback->sendFailure(DispatchResponse::ServerError(
++        "FacetraDebug requires a trusted client allowed to write files"));
++    return;
++  }
++  if (starting_ || capturing_ || operation_in_flight_ ||
++      stop_record_in_flight_) {
++    callback->sendFailure(
++        DispatchResponse::ServerError("a capture session is already active"));
++    return;
++  }
++  if (!InRange(max_frames, kMinFrames, kMaxFrames) ||
++      !InRange(max_duration_ms, kMinDurationMs, kMaxDurationMs) ||
++      !InRange(max_bytes, kMinBytes, kMaxBytes) ||
++      !InRange(interval_ms, kMinIntervalMs, kMaxIntervalMs)) {
++    callback->sendFailure(DispatchResponse::InvalidParams(
++        "capture bounds are outside the supported range"));
++    return;
++  }
++
++  scoped_refptr<DevToolsAgentHost> requested_target =
++      DevToolsAgentHost::GetForId(target_id);
++  if (!requested_target ||
++      (requested_target->GetType() != DevToolsAgentHost::kTypePage &&
++       requested_target->GetType() != DevToolsAgentHost::kTypeTab) ||
++      !requested_target->GetWebContents()) {
++    callback->sendFailure(DispatchResponse::InvalidParams(
++        "targetId must identify a live page or tab target"));
++    return;
++  }
++  scoped_refptr<DevToolsAgentHost> canonical_target =
++      DevToolsAgentHost::GetOrCreateForTab(requested_target->GetWebContents());
++  if (!canonical_target || !canonical_target->GetWebContents()) {
++    callback->sendFailure(DispatchResponse::ServerError(
++        "failed to canonicalize targetId as a stable tab target"));
++    return;
++  }
++
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  const base::FilePath output_root =
++      command_line->GetSwitchValuePath(switches::kFacetraUiDebugRoot);
++  if (output_root.empty() || !output_root.IsAbsolute()) {
++    callback->sendFailure(DispatchResponse::ServerError(
++        "--facetra-ui-debug-root must be an absolute trusted directory"));
++    return;
++  }
++
++  max_duration_ms_ = max_duration_ms.value_or(kDefaultDurationMs);
++  max_bytes_ = max_bytes.value_or(kDefaultBytes);
++  interval_ms_ = interval_ms.value_or(kDefaultIntervalMs);
++  const int frames_for_duration =
++      (max_duration_ms_ + interval_ms_ - 1) / interval_ms_;
++  max_frames_ = max_frames.value_or(std::min(kMaxFrames, frames_for_duration));
++  next_frame_id_ = 1;
++  stored_frames_ = 0;
++  deduplicated_frames_ = 0;
++  gap_frames_ = 0;
++  gap_ranges_ = 0;
++  current_consecutive_gap_duration_ms_ = 0;
++  max_consecutive_gap_duration_ms_ = 0;
++  stored_bytes_ = 0;
++  frames_.clear();
++  last_observed_frame_.reset();
++  last_flush_request_at_ = base::TimeTicks();
++  stop_reason_.clear();
++  stop_requested_ = false;
++  requested_target_id_ = target_id;
++  canonical_target_id_ = canonical_target->GetId();
++  target_title_ = canonical_target->GetTitle();
++  target_url_ = canonical_target->GetURL().spec();
++  session_id_ = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  session_path_ = output_root.AppendASCII("facetra-" + session_id_);
++  starting_ = true;
++  operation_in_flight_ = true;
++
++  base::Value::Dict session;
++  session.Set("protocolVersion", 1);
++  session.Set("sessionId", session_id_);
++  session.Set("requestedTargetId", requested_target_id_);
++  session.Set("canonicalTargetId", canonical_target_id_);
++  session.Set("targetTitle", target_title_);
++  session.Set("targetUrl", target_url_);
++  base::Value::List captured_target_ids;
++  captured_target_ids.Append(canonical_target_id_);
++  session.Set("capturedTargetIds", std::move(captured_target_ids));
++  session.Set("excludedTargetPolicy", "all targets except canonicalTargetId");
++  session.Set("captureStage", "render-widget-host-view-copy-from-surface");
++  session.Set("payloadFormat", "png");
++  session.Set("payloadIntegrity", "sha256-stored-png");
++  session.Set("spoolFormat", "facetra-frame-record-v1");
++  session.Set("flushPolicy", "at-most-every-200ms-plus-final-stop");
++  session.Set("dedupe", "sameAsPrevious-by-stored-png-sha256");
++  session.Set("gapCoalescing", "contiguous-missed-deadline-ranges");
++  session.Set("lossAccounting", true);
++  session.Set("sampleIntervalMs", interval_ms_);
++  session.Set("maxFrames", max_frames_);
++  session.Set("maxDurationMs", max_duration_ms_);
++  session.Set("maxBytes", max_bytes_);
++  session.Set("nativeDecorations", false);
++  session.Set("protectedContent", false);
++  session.Set("presentationCorrelation", false);
++  session.Set("complete", false);
++  base::Value::List exclusions;
++  exclusions.Append(
++      "frames between configured samples are not capture attempts");
++  exclusions.Append(
++      "swap acknowledgement and presentation feedback are not correlated");
++  exclusions.Append(
++      "native window decorations and protected overlays are excluded");
++  exclusions.Append("surface copies may be stale when the target is occluded");
++  exclusions.Append(
++      "the shortest transient frame is not guaranteed to be sampled");
++  session.Set("knownExclusions", std::move(exclusions));
++
++  spool_task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&FacetraDebugArtifactSpool::CreateSession, session_path_,
++                     JsonOrEmpty(std::move(session))),
++      base::BindOnce(&FacetraDebugHandler::OnSessionCreated,
++                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++DispatchResponse FacetraDebugHandler::Stop() {
++  if (!starting_ && !capturing_ && !operation_in_flight_ &&
++      !stop_record_in_flight_) {
++    return DispatchResponse::ServerError("no capture session is active");
++  }
++  RequestStop("client");
++  return DispatchResponse::Success();
++}
++
++DispatchResponse FacetraDebugHandler::GetStatus(std::string* status) {
++  *status = BuildStatusJson();
++  return DispatchResponse::Success();
++}
++
++void FacetraDebugHandler::MaterializeFrame(
++    int frame_id,
++    std::unique_ptr<MaterializeFrameCallback> callback) {
++  auto frame = frames_.find(frame_id);
++  if (frame == frames_.end()) {
++    callback->sendFailure(
++        DispatchResponse::InvalidParams("frameId has not been stored"));
++    return;
++  }
++  spool_task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&FacetraDebugArtifactSpool::MaterializeFrame,
++                     session_path_, frame->second),
++      base::BindOnce(&FacetraDebugHandler::OnFrameMaterialized,
++                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void FacetraDebugHandler::OnSessionCreated(
++    std::unique_ptr<StartCallback> callback,
++    FacetraDebugSpoolResult result) {
++  operation_in_flight_ = false;
++  starting_ = false;
++  if (!result.ok) {
++    requested_target_id_.clear();
++    canonical_target_id_.clear();
++    target_title_.clear();
++    target_url_.clear();
++    callback->sendFailure(DispatchResponse::ServerError(result.error));
++    return;
++  }
++  capturing_ = true;
++  started_at_ = base::TimeTicks::Now();
++  started_wall_time_ = base::Time::Now();
++  next_deadline_ = started_at_;
++  callback->sendSuccess(session_id_, session_path_.AsUTF8Unsafe());
++  if (stop_requested_) {
++    FinishStop();
++  } else {
++    ScheduleCapture();
++  }
++}
++
++void FacetraDebugHandler::ScheduleCapture() {
++  if (!capturing_ || stop_requested_ || operation_in_flight_) {
++    return;
++  }
++  if (next_frame_id_ > max_frames_) {
++    RequestStop("max-frames");
++    return;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  const base::TimeTicks session_end =
++      started_at_ + base::Milliseconds(max_duration_ms_);
++  const base::TimeTicks accounting_now = std::min(now, session_end);
++
++  // Preserve a fixed sampling clock. Durable writes and UI stalls cannot
++  // silently collapse requested samples. Collapse a contiguous overdue run
++  // into one range so accounting cannot amplify the stall with more I/O.
++  const base::TimeDelta interval = base::Milliseconds(interval_ms_);
++  if (accounting_now >= next_deadline_ + interval) {
++    const int64_t missed = (accounting_now - next_deadline_).InMicroseconds() /
++                           interval.InMicroseconds();
++    const int remaining = max_frames_ - next_frame_id_ + 1;
++    const int count = static_cast<int>(std::min<int64_t>(missed, remaining));
++    const int start_frame_id = next_frame_id_;
++    const int end_frame_id = start_frame_id + count - 1;
++    const base::TimeTicks start_deadline = next_deadline_;
++    next_frame_id_ += count;
++    next_deadline_ +=
++        base::Milliseconds(static_cast<int64_t>(interval_ms_) * count);
++    StoreGapRange(
++        start_frame_id, end_frame_id, TimestampForDeadline(start_deadline),
++        TimestampForDeadline(next_deadline_), count, count * interval_ms_,
++        "capture-busy-or-ui-stalled-at-deadline");
++    return;
++  }
++  if (now >= session_end) {
++    RequestStop("max-duration");
++    return;
++  }
++  capture_timer_.Start(FROM_HERE,
++                       std::max(base::TimeDelta(), next_deadline_ - now),
++                       base::BindOnce(&FacetraDebugHandler::CaptureNextFrame,
++                                      weak_ptr_factory_.GetWeakPtr()));
++}
++
++void FacetraDebugHandler::CaptureNextFrame() {
++  if (!capturing_ || stop_requested_ || operation_in_flight_) {
++    return;
++  }
++  const int frame_id = next_frame_id_++;
++  next_deadline_ += base::Milliseconds(interval_ms_);
++  const double timestamp = NowSeconds();
++  scoped_refptr<DevToolsAgentHost> target =
++      DevToolsAgentHost::GetForId(canonical_target_id_);
++  WebContents* web_contents =
++      target && (target->GetType() == DevToolsAgentHost::kTypePage ||
++                 target->GetType() == DevToolsAgentHost::kTypeTab)
++          ? target->GetWebContents()
++          : nullptr;
++  RenderWidgetHostView* view =
++      web_contents ? web_contents->GetRenderWidgetHostView() : nullptr;
++  if (!view) {
++    StoreGap(frame_id, timestamp, "target-closed");
++    RequestStop("target-closed");
++    return;
++  }
++
++  operation_in_flight_ = true;
++  base::ScopedClosureRunner capturer_handle =
++      web_contents->IncrementCapturerCount(gfx::Size(), /*stay_hidden=*/true,
++                                           /*stay_awake=*/true,
++                                           /*is_activity=*/false);
++  OwnedBitmapCallback on_bitmap = base::BindOnce(
++      &FacetraDebugHandler::OnBitmap, weak_ptr_factory_.GetWeakPtr(), frame_id,
++      timestamp, std::move(capturer_handle));
++  view->CopyFromSurface(
++      gfx::Rect(), gfx::Size(),
++      base::BindOnce(&CopyBitmapAndPost,
++                     base::SingleThreadTaskRunner::GetCurrentDefault(),
++                     std::move(on_bitmap)));
++}
++
++void FacetraDebugHandler::OnBitmap(int frame_id,
++                                   double timestamp,
++                                   base::ScopedClosureRunner capturer_handle,
++                                   SkBitmap bitmap) {
++  // Keep the capture hold alive until this UI-sequence callback begins.
++  (void)capturer_handle;
++  if (bitmap.drawsNothing() || bitmap.width() <= 0 || bitmap.height() <= 0) {
++    operation_in_flight_ = false;
++    StoreGap(frame_id, timestamp, "copy-from-surface-failed");
++    return;
++  }
++
++  const int byte_budget = std::max(0, max_bytes_ - stored_bytes_);
++
++  spool_task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&FacetraDebugArtifactSpool::StoreFrame, session_path_,
++                     frame_id, timestamp, std::move(bitmap), byte_budget,
++                     last_observed_frame_, ShouldFlushRecord()),
++      base::BindOnce(&FacetraDebugHandler::OnFrameStored,
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++void FacetraDebugHandler::StoreGap(int frame_id,
++                                   double timestamp,
++                                   std::string reason) {
++  StoreGapRange(frame_id, frame_id, timestamp,
++                timestamp + static_cast<double>(interval_ms_) / 1000.0,
++                /*count=*/1, interval_ms_, std::move(reason));
++}
++
++void FacetraDebugHandler::StoreGapRange(int start_frame_id,
++                                        int end_frame_id,
++                                        double start_timestamp,
++                                        double end_timestamp,
++                                        int count,
++                                        int duration_ms,
++                                        std::string reason) {
++  operation_in_flight_ = true;
++  spool_task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&FacetraDebugArtifactSpool::StoreGap, session_path_,
++                     start_frame_id, end_frame_id, start_timestamp,
++                     end_timestamp, count, duration_ms, std::move(reason),
++                     ShouldFlushRecord()),
++      base::BindOnce(&FacetraDebugHandler::OnGapStored,
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++void FacetraDebugHandler::OnGapStored(FacetraDebugGapRecord record) {
++  operation_in_flight_ = false;
++  gap_frames_ += record.count;
++  ++gap_ranges_;
++  current_consecutive_gap_duration_ms_ += record.duration_ms;
++  max_consecutive_gap_duration_ms_ = std::max(
++      max_consecutive_gap_duration_ms_, current_consecutive_gap_duration_ms_);
++  if (!record.ok) {
++    record.reason = "artifact-spool-failure:" + record.error;
++    stop_requested_ = true;
++    stop_reason_ = "artifact-spool-failure";
++  }
++  if (frontend_) {
++    frontend_->CaptureGap(record.start_frame_id, record.end_frame_id,
++                          record.start_timestamp, record.end_timestamp,
++                          record.count, record.duration_ms, record.reason);
++  }
++  if (stop_requested_) {
++    FinishStop();
++  } else {
++    ScheduleCapture();
++  }
++}
++
++void FacetraDebugHandler::OnFrameStored(FacetraDebugFrameRecord record) {
++  operation_in_flight_ = false;
++  if (!record.ok) {
++    stored_bytes_ += record.record_bytes;
++    if (record.limit_exceeded) {
++      stop_requested_ = true;
++      stop_reason_ = "max-bytes";
++      StoreGap(record.frame_id, record.timestamp,
++               "encoded-frame-exceeds-byte-budget");
++      return;
++    }
++    StoreGap(record.frame_id, record.timestamp,
++             "artifact-spool-failure:" + record.error);
++    stop_requested_ = true;
++    stop_reason_ = "artifact-spool-failure";
++    return;
++  }
++
++  current_consecutive_gap_duration_ms_ = 0;
++  if (record.deduplicated) {
++    ++deduplicated_frames_;
++  } else {
++    ++stored_frames_;
++    stored_bytes_ += record.record_bytes;
++  }
++  frames_[record.frame_id] = record;
++  last_observed_frame_ = record;
++  if (frontend_) {
++    if (record.deduplicated) {
++      frontend_->FrameDeduplicated(record.frame_id, record.timestamp,
++                                   record.same_as_frame_id, record.width,
++                                   record.height, record.sha256);
++    } else {
++      frontend_->FrameStored(record.frame_id, record.timestamp, record.width,
++                             record.height, record.format, record.byte_offset,
++                             record.encoded_bytes, record.record_bytes,
++                             record.sha256);
++    }
++  }
++  if (stop_requested_) {
++    FinishStop();
++  } else {
++    ScheduleCapture();
++  }
++}
++
++void FacetraDebugHandler::RequestStop(std::string reason) {
++  capture_timer_.Stop();
++  stop_requested_ = true;
++  if (stop_reason_.empty()) {
++    stop_reason_ = std::move(reason);
++  }
++  if (!starting_ && !operation_in_flight_) {
++    FinishStop();
++  }
++}
++
++void FacetraDebugHandler::FinishStop() {
++  if (stop_record_in_flight_) {
++    return;
++  }
++  capture_timer_.Stop();
++  capturing_ = false;
++  stop_record_in_flight_ = true;
++  const std::string reason = stop_reason_.empty() ? "client" : stop_reason_;
++  spool_task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&FacetraDebugArtifactSpool::StoreStopped, session_path_,
++                     reason, stored_frames_, deduplicated_frames_, gap_frames_,
++                     gap_ranges_, stored_bytes_,
++                     max_consecutive_gap_duration_ms_),
++      base::BindOnce(&FacetraDebugHandler::OnStopStored,
++                     weak_ptr_factory_.GetWeakPtr(), reason));
++}
++
++void FacetraDebugHandler::OnStopStored(std::string reason,
++                                       FacetraDebugSpoolResult result) {
++  stop_record_in_flight_ = false;
++  stop_requested_ = false;
++  if (!result.ok) {
++    stop_reason_ = "artifact-spool-failure:" + result.error;
++  } else {
++    stop_reason_ = std::move(reason);
++  }
++  if (frontend_) {
++    frontend_->CaptureStopped(stop_reason_, stored_frames_,
++                              deduplicated_frames_, gap_frames_, gap_ranges_,
++                              stored_bytes_, max_consecutive_gap_duration_ms_);
++  }
++}
++
++void FacetraDebugHandler::OnFrameMaterialized(
++    std::unique_ptr<MaterializeFrameCallback> callback,
++    FacetraDebugMaterializeResult result) {
++  if (!result.ok) {
++    callback->sendFailure(DispatchResponse::ServerError(result.error));
++    return;
++  }
++  callback->sendSuccess(result.path.AsUTF8Unsafe());
++}
++
++std::string FacetraDebugHandler::BuildCapabilitiesJson() const {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  base::Value::Dict capabilities;
++  capabilities.Set("protocolVersion", 1);
++  capabilities.Set(
++      "available",
++      may_write_local_files_ &&
++          command_line->HasSwitch(switches::kFacetraUiDebug) &&
++          !command_line->GetSwitchValuePath(switches::kFacetraUiDebugRoot)
++               .empty());
++  capabilities.Set("captureStage", "render-widget-host-view-copy-from-surface");
++  capabilities.Set("payloadFormat", "png");
++  capabilities.Set("payloadIntegrity", "sha256-stored-png");
++  capabilities.Set("spoolFormat", "facetra-frame-record-v1");
++  capabilities.Set("minIntervalMs", kMinIntervalMs);
++  capabilities.Set("maxIntervalMs", kMaxIntervalMs);
++  capabilities.Set("recommendedIntervalMs", kDefaultIntervalMs);
++  capabilities.Set("flushIntervalMs",
++                   static_cast<int>(kFlushInterval.InMilliseconds()));
++  capabilities.Set("maxDurationMs", kMaxDurationMs);
++  capabilities.Set("maxFrames", kMaxFrames);
++  capabilities.Set("maxBytes", kMaxBytes);
++  capabilities.Set("browserTargetOnly", true);
++  capabilities.Set("explicitTargetRequired", true);
++  capabilities.Set("stableTabTargetAcrossNavigation", true);
++  capabilities.Set("lossAccounting", true);
++  capabilities.Set("bounded", true);
++  capabilities.Set("nativeRuntimeVerified", true);
++  capabilities.Set("nativeDecorations", false);
++  capabilities.Set("protectedContent", false);
++  capabilities.Set("presentationCorrelation", false);
++  capabilities.Set("mayBeStaleWhenOccluded", true);
++  capabilities.Set("shortestTransientGuaranteed", false);
++  capabilities.Set("dedupe", true);
++  capabilities.Set("dedupeRecordType", "sameAsPrevious");
++  capabilities.Set("gapRecordType", "gapRange");
++  capabilities.Set("gapCoalescing", true);
++  capabilities.Set("complete", false);
++  return JsonOrEmpty(std::move(capabilities));
++}
++
++std::string FacetraDebugHandler::BuildStatusJson() const {
++  base::Value::Dict status;
++  status.Set("starting", starting_);
++  status.Set("capturing", capturing_);
++  status.Set("operationInFlight", operation_in_flight_);
++  status.Set("stopping", stop_requested_ || stop_record_in_flight_);
++  status.Set("sessionId", session_id_);
++  status.Set("sessionPath", session_path_.AsUTF8Unsafe());
++  status.Set("requestedTargetId", requested_target_id_);
++  status.Set("canonicalTargetId", canonical_target_id_);
++  status.Set("targetTitle", target_title_);
++  status.Set("targetUrl", target_url_);
++  base::Value::List captured_target_ids;
++  if (!canonical_target_id_.empty()) {
++    captured_target_ids.Append(canonical_target_id_);
++  }
++  status.Set("capturedTargetIds", std::move(captured_target_ids));
++  status.Set("excludedTargetPolicy", "all targets except canonicalTargetId");
++  const int observed_frames = stored_frames_ + deduplicated_frames_;
++  const int attempted_frames = next_frame_id_ - 1;
++  const int accounted_frames = observed_frames + gap_frames_;
++  status.Set("uniqueFrames", stored_frames_);
++  status.Set("storedFrames", stored_frames_);
++  status.Set("deduplicatedFrames", deduplicated_frames_);
++  status.Set("observedFrames", observed_frames);
++  status.Set("gapFrames", gap_frames_);
++  status.Set("gapRanges", gap_ranges_);
++  status.Set("gaps", gap_frames_);
++  status.Set("attemptedFrames", attempted_frames);
++  status.Set("accountedFrames", accounted_frames);
++  status.Set("unaccountedFrames",
++             std::max(0, attempted_frames - accounted_frames));
++  status.Set("observedRatio",
++             attempted_frames == 0
++                 ? 1.0
++                 : static_cast<double>(observed_frames) / attempted_frames);
++  status.Set("maxConsecutiveGapDurationMs", max_consecutive_gap_duration_ms_);
++  status.Set("maxUnobservedRunMs", max_consecutive_gap_duration_ms_);
++  status.Set("bytes", stored_bytes_);
++  status.Set("nextFrameId", next_frame_id_);
++  status.Set("intervalMs", interval_ms_);
++  status.Set("maxFrames", max_frames_);
++  status.Set("maxDurationMs", max_duration_ms_);
++  status.Set("maxBytes", max_bytes_);
++  status.Set("budgetStop", stop_reason_ == "max-bytes");
++  status.Set("stopReason", stop_reason_);
++  return JsonOrEmpty(std::move(status));
++}
++
++double FacetraDebugHandler::NowSeconds() const {
++  return base::Time::Now().InSecondsFSinceUnixEpoch();
++}
++
++double FacetraDebugHandler::TimestampForDeadline(
++    base::TimeTicks deadline) const {
++  return (started_wall_time_ + (deadline - started_at_))
++      .InSecondsFSinceUnixEpoch();
++}
++
++bool FacetraDebugHandler::ShouldFlushRecord() {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (last_flush_request_at_.is_null() ||
++      now - last_flush_request_at_ >= kFlushInterval) {
++    last_flush_request_at_ = now;
++    return true;
++  }
++  return false;
++}
++
++}  // namespace content::protocol
+diff --git a/content/browser/devtools/protocol/facetra_debug_handler.h b/content/browser/devtools/protocol/facetra_debug_handler.h
+new file mode 100644
+index 0000000..03bb1a7
+--- /dev/null
++++ b/content/browser/devtools/protocol/facetra_debug_handler.h
+@@ -0,0 +1,116 @@
++// Copyright 2026 Facetra
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_DEVTOOLS_PROTOCOL_FACETRA_DEBUG_HANDLER_H_
++#define CONTENT_BROWSER_DEVTOOLS_PROTOCOL_FACETRA_DEBUG_HANDLER_H_
++
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/functional/callback_helpers.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "content/browser/devtools/protocol/devtools_domain_handler.h"
++#include "content/browser/devtools/protocol/facetra_debug.h"
++#include "content/browser/devtools/protocol/facetra_debug_artifact_spool.h"
++
++class SkBitmap;
++
++namespace content::protocol {
++
++class FacetraDebugHandler : public DevToolsDomainHandler,
++                            public FacetraDebug::Backend {
++ public:
++  explicit FacetraDebugHandler(bool may_write_local_files);
++  ~FacetraDebugHandler() override;
++
++ private:
++  void Wire(UberDispatcher* dispatcher) override;
++
++  DispatchResponse GetCapabilities(std::string* capabilities) override;
++  void Start(const std::string& target_id,
++             std::optional<int> max_frames,
++             std::optional<int> max_duration_ms,
++             std::optional<int> max_bytes,
++             std::optional<int> interval_ms,
++             std::unique_ptr<StartCallback> callback) override;
++  DispatchResponse Stop() override;
++  DispatchResponse GetStatus(std::string* status) override;
++  void MaterializeFrame(
++      int frame_id,
++      std::unique_ptr<MaterializeFrameCallback> callback) override;
++
++  void OnSessionCreated(std::unique_ptr<StartCallback> callback,
++                        FacetraDebugSpoolResult result);
++  void ScheduleCapture();
++  void CaptureNextFrame();
++  void OnBitmap(int frame_id,
++                double timestamp,
++                base::ScopedClosureRunner capturer_handle,
++                SkBitmap bitmap);
++  void StoreGap(int frame_id, double timestamp, std::string reason);
++  void StoreGapRange(int start_frame_id,
++                     int end_frame_id,
++                     double start_timestamp,
++                     double end_timestamp,
++                     int count,
++                     int duration_ms,
++                     std::string reason);
++  void OnGapStored(FacetraDebugGapRecord record);
++  void OnFrameStored(FacetraDebugFrameRecord record);
++  void RequestStop(std::string reason);
++  void FinishStop();
++  void OnStopStored(std::string reason, FacetraDebugSpoolResult result);
++  void OnFrameMaterialized(std::unique_ptr<MaterializeFrameCallback> callback,
++                           FacetraDebugMaterializeResult result);
++  std::string BuildCapabilitiesJson() const;
++  std::string BuildStatusJson() const;
++  double NowSeconds() const;
++  double TimestampForDeadline(base::TimeTicks deadline) const;
++  bool ShouldFlushRecord();
++
++  const bool may_write_local_files_;
++  std::unique_ptr<FacetraDebug::Frontend> frontend_;
++  scoped_refptr<base::SequencedTaskRunner> spool_task_runner_;
++  base::OneShotTimer capture_timer_;
++  base::TimeTicks started_at_;
++  base::Time started_wall_time_;
++  base::TimeTicks next_deadline_;
++  base::TimeTicks last_flush_request_at_;
++  base::FilePath session_path_;
++  std::string session_id_;
++  std::string requested_target_id_;
++  std::string canonical_target_id_;
++  std::string target_title_;
++  std::string target_url_;
++  std::string stop_reason_;
++  std::map<int, FacetraDebugFrameRecord> frames_;
++  std::optional<FacetraDebugFrameRecord> last_observed_frame_;
++  int max_frames_ = 600;
++  int max_duration_ms_ = 120000;
++  int max_bytes_ = 512 * 1024 * 1024;
++  int interval_ms_ = 100;
++  int next_frame_id_ = 1;
++  int stored_frames_ = 0;
++  int deduplicated_frames_ = 0;
++  int gap_frames_ = 0;
++  int gap_ranges_ = 0;
++  int current_consecutive_gap_duration_ms_ = 0;
++  int max_consecutive_gap_duration_ms_ = 0;
++  int stored_bytes_ = 0;
++  bool starting_ = false;
++  bool capturing_ = false;
++  bool operation_in_flight_ = false;
++  bool stop_requested_ = false;
++  bool stop_record_in_flight_ = false;
++  base::WeakPtrFactory<FacetraDebugHandler> weak_ptr_factory_{this};
++};
++
++}  // namespace content::protocol
++
++#endif  // CONTENT_BROWSER_DEVTOOLS_PROTOCOL_FACETRA_DEBUG_HANDLER_H_
+diff --git a/content/browser/devtools/protocol_config.json b/content/browser/devtools/protocol_config.json
+index 05a528e..6c9edc5 100644
+--- a/content/browser/devtools/protocol_config.json
++++ b/content/browser/devtools/protocol_config.json
+@@ -205,6 +205,10 @@
+                 "domain": "Tracing",
+                 "async": ["start", "getCategories", "requestMemoryDump"]
+             },
++            {
++                "domain": "FacetraDebug",
++                "async": ["start", "materializeFrame"]
++            },
+             {
+                 "domain": "VisualDebugger",
+                 "include": ["filterStream", "startStream", "stopStream"],
+diff --git a/content/public/common/content_switches.cc b/content/public/common/content_switches.cc
+index bbe57f4..48b1c0b 100644
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -434,9 +434,10 @@ const char kEnableWebGLDraftExtensions[] = "enable-webgl-draft-extensions";
+ // Enables WebGL rendering into a scanout buffer for overlay support.
+ const char kEnableWebGLImageChromium[] = "enable-webgl-image-chromium";
+ 
+-// Identifies a Facetra UI-debug runtime to attached DevTools clients. The
+-// switch has no effect unless the caller opts in explicitly.
++// Enables the source-built Facetra native UI-debugging surface. This switch is
++// inert unless the caller also supplies a trusted artifact root.
+ const char kFacetraUiDebug[] = "facetra-ui-debug";
++const char kFacetraUiDebugRoot[] = "facetra-ui-debug-root";
+ 
+ // Define an alias root directory which is replaced with the replacement string
+ // in file URLs. The format is "/alias=/replacement", which would turn
+diff --git a/content/public/common/content_switches.h b/content/public/common/content_switches.h
+index cc7a865..fbd47d5 100644
+--- a/content/public/common/content_switches.h
++++ b/content/public/common/content_switches.h
+@@ -128,6 +128,7 @@ CONTENT_EXPORT extern const char kEnableWebGLDraftExtensions[];
+ CONTENT_EXPORT extern const char kEnableWebGLImageChromium[];
+ CONTENT_EXPORT extern const char kEnableWebVR[];
+ CONTENT_EXPORT extern const char kFacetraUiDebug[];
++CONTENT_EXPORT extern const char kFacetraUiDebugRoot[];
+ CONTENT_EXPORT extern const char kFileUrlPathAlias[];
+ CONTENT_EXPORT extern const char kForceDisplayList2dCanvas[];
+ CONTENT_EXPORT extern const char kForcePresentationReceiverForTesting[];
+-- 
+2.50.1 (Apple Git-155)
+
